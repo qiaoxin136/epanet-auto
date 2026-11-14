@@ -507,7 +507,6 @@ function App({ user, signOut }: AppProps) {
   const picInputRef = useRef<HTMLInputElement | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const folderJsonInputRef = useRef<HTMLInputElement | null>(null);
-  const singleJsonFilesInputRef = useRef<HTMLInputElement | null>(null);
   const inpFileInputRef = useRef<HTMLInputElement | null>(null);
   const lastScannedFolderRef = useRef<string>("");
   const demMapContainerRef = useRef<HTMLDivElement | null>(null);
@@ -2585,32 +2584,11 @@ function App({ user, signOut }: AppProps) {
               <button
                 type="button"
                 className="layer-upload-btn"
-                onClick={() => singleJsonFilesInputRef.current?.click()}
-                title="Upload or replace individual .json / .geojson files"
-              >
-                📄 Upload Files
-              </button>
-              <button
-                type="button"
-                className="layer-upload-btn"
                 onClick={() => folderJsonInputRef.current?.click()}
                 title="Browse local folder for Water System JSON files"
               >
                 📂 Browse
               </button>
-              <input
-                ref={singleJsonFilesInputRef}
-                type="file"
-                multiple
-                accept=".json,.geojson,application/json"
-                style={{ display: "none" }}
-                onChange={(e) => {
-                  if (e.target.files) {
-                    void handleUploadWaterJsonFiles(e.target.files);
-                    e.target.value = "";
-                  }
-                }}
-              />
               <input
                 ref={folderJsonInputRef}
                 type="file"
