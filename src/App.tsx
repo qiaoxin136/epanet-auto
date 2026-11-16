@@ -7,6 +7,7 @@ import {
   ChatMessage,
   ConversationThread,
   ExecutionMode,
+  clearAllFilesInAmplifyBackend,
   deleteInpFileFromAmplifyStorage,
   fetchInpFileContentFromAmplifyStorage,
   listInpFilesInAmplifyStorage,
@@ -477,6 +478,7 @@ function App({ user, signOut }: AppProps) {
   const [deletingStoredFileName, setDeletingStoredFileName] = useState<
     string | null
   >(null);
+  const [isClearingBackend, setIsClearingBackend] = useState<boolean>(false);
   const [isEditingInp, setIsEditingInp] = useState<boolean>(false);
   const [editingInpFileName, setEditingInpFileName] = useState<string>("");
   const [editingInpContent, setEditingInpContent] = useState<string>("");
@@ -1697,6 +1699,48 @@ function App({ user, signOut }: AppProps) {
     }
   }
 
+  async function handleClearAllAmplifyBackendFiles() {
+    if (isClearingBackend) return;
+    setIsClearingBackend(true);
+    setUploadError(null);
+    try {
+      const { deletedFilesCount, deletedRecordsCount } =
+        await clearAllFilesInAmplifyBackend();
+      const remaining = await listInpFilesInAmplifyStorage();
+      setAmplifyStoredInpFiles(remaining);
+      setBuildResult(null);
+      setIsEditingInp(false);
+      setEditingInpFileName("");
+      setEditingInpContent("");
+      setInpModifiedByBedrockAt(null);
+
+      const ts = new Date().toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+      setInpUploadedToBackendAt(
+        `Cleared all files from AWS Amplify Backend (${ts})`
+      );
+
+      appendAgentConversationPair(
+        "Clear all files in AWS Amplify backend",
+        [
+          "### 🗑️ Cleared All Files in AWS Amplify Backend",
+          "",
+          `- **Deleted Stored Files:** \`${deletedFilesCount}\``,
+          `- **Removed Cloud Storage / Backend Records:** \`${deletedRecordsCount}\``,
+          `- **Remaining Files in Amplify Storage:** \`${remaining.length}\``,
+        ].join("\n")
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setUploadError(`Failed to clear AWS Amplify backend files: ${msg}`);
+    } finally {
+      setIsClearingBackend(false);
+    }
+  }
+
   async function handleUploadInpFile(file: File) {
     setIsUploadingInp(true);
     setUploadError(null);
@@ -2131,6 +2175,15 @@ function App({ user, signOut }: AppProps) {
               onClick={() => setShowSettings((prev) => !prev)}
             >
               ⚙ {showSettings ? "Hide Settings" : "Settings"}
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => void handleClearAllAmplifyBackendFiles()}
+              disabled={isClearingBackend}
+              title="Delete all files in AWS Amplify backend"
+            >
+              {isClearingBackend ? "⏳ Clearing..." : "Clear"}
             </button>
             <button
               type="button"

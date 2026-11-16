@@ -394,26 +394,39 @@ async function appSyncListTodos(
   limit: number = 150
 ): Promise<AppSyncTodoRecord[]> {
   try {
-    const data = await executeAppSyncGraphql<{
-      listTodos?: { items?: Array<AppSyncTodoRecord | null> | null } | null;
-    }>(
-      `query ListTodos($limit: Int) {
-        listTodos(limit: $limit) {
-          items {
-            id
-            content
-            updatedAt
+    const collected: AppSyncTodoRecord[] = [];
+    let nextToken: string | null | undefined = null;
+    let pageGuard = 0;
+
+    do {
+      const data: {
+        listTodos?: {
+          items?: Array<AppSyncTodoRecord | null> | null;
+          nextToken?: string | null;
+        } | null;
+      } | null = await executeAppSyncGraphql(
+        `query ListTodos($limit: Int, $nextToken: String) {
+          listTodos(limit: $limit, nextToken: $nextToken) {
+            items {
+              id
+              content
+              updatedAt
+            }
+            nextToken
           }
-        }
-      }`,
-      { limit }
-    );
-    const items = (data?.listTodos?.items || []).filter(
-      (item): item is AppSyncTodoRecord => Boolean(item && item.id)
-    );
-    if (items.length > 0 || data?.listTodos) {
-      return items;
-    }
+        }`,
+        { limit, nextToken: nextToken || null }
+      );
+
+      const pageItems = (data?.listTodos?.items || []).filter(
+        (item): item is AppSyncTodoRecord => Boolean(item && item.id)
+      );
+      collected.push(...pageItems);
+      nextToken = data?.listTodos?.nextToken;
+      pageGuard += 1;
+    } while (nextToken && pageGuard < 25);
+
+    return collected;
   } catch {
     // Fallback to Amplify Data client below
   }
@@ -808,6 +821,113 @@ export async function deleteInpFileFromAmplifyStorage(
   }
 
   return true;
+}
+
+export async function clearAllFilesInAmplifyBackend(): Promise<{
+  deletedFilesCount: number;
+  deletedRecordsCount: number;
+}> {
+  const discoveredFileNames = new Set<string>();
+  for (const cached of readLocalInpStorageCache()) {
+    if (cached.fileName) {
+      discoveredFileNames.add(normalizeInpFileName(cached.fileName).toLowerCase());
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.removeItem(LOCAL_STORAGE_INP_CACHE_KEY);
+    } catch {
+      // Ignore localStorage issues
+    }
+  }
+
+  let deletedRecordsCount = 0;
+  let cloudClearedCleanly = true;
+
+  if (isAmplifyStorageBucketConfigured()) {
+    for (const prefix of ["inp-files/", ""]) {
+      try {
+        const s3List = await list({
+          path: prefix,
+          options: { listAll: true },
+        });
+        const s3Items = s3List.items || [];
+        for (const s3Item of s3Items) {
+          if (!s3Item.path) continue;
+          const baseName = s3Item.path.split("/").pop()?.trim();
+          if (baseName && baseName.toLowerCase().endsWith(".inp")) {
+            discoveredFileNames.add(baseName.toLowerCase());
+          }
+          try {
+            await remove({ path: s3Item.path });
+            deletedRecordsCount += 1;
+          } catch {
+            cloudClearedCleanly = false;
+          }
+        }
+      } catch {
+        // Ignore if prefix listing is restricted
+      }
+    }
+  }
+
+  if (isAmplifyBackendConfigured()) {
+    try {
+      for (let pass = 0; pass < 2; pass++) {
+        const allTodos = await appSyncListTodos(200);
+        if (allTodos.length === 0) break;
+
+        const idsToDelete = new Set<string>();
+        for (const todo of allTodos) {
+          if (!todo?.id) continue;
+          idsToDelete.add(todo.id);
+          if (todo.content) {
+            try {
+              const parsed = JSON.parse(todo.content) as { fileName?: string };
+              if (parsed.fileName) {
+                discoveredFileNames.add(
+                  normalizeInpFileName(parsed.fileName).toLowerCase()
+                );
+              }
+            } catch {
+              // Ignore non-JSON records
+            }
+          }
+        }
+
+        const idArray = Array.from(idsToDelete);
+        for (let i = 0; i < idArray.length; i += 10) {
+          const batch = idArray.slice(i, i + 10);
+          const results = await Promise.all(
+            batch.map((id) => appSyncDeleteTodo(id))
+          );
+          deletedRecordsCount += results.filter(Boolean).length;
+        }
+      }
+    } catch {
+      cloudClearedCleanly = false;
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    try {
+      if (cloudClearedCleanly) {
+        window.localStorage.removeItem(LOCAL_STORAGE_DELETED_INP_KEY);
+      } else {
+        for (const name of discoveredFileNames) {
+          markInpFileDeletedLocally(name, true);
+        }
+      }
+    } catch {
+      // Ignore localStorage issues
+    }
+  }
+
+  return {
+    deletedFilesCount: discoveredFileNames.size,
+    deletedRecordsCount,
+  };
 }
 
 export async function listInpFilesInAmplifyStorage(): Promise<
