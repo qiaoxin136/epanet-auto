@@ -103,7 +103,8 @@ function parseDataUrlPdf(
 
 function normalizeMessagesForBedrock(
   messages: ChatTurn[],
-  includeImageBytes: boolean
+  includeImageBytes: boolean,
+  allowPdfDocumentBlock: boolean = true
 ): Array<{
   role: "user" | "assistant";
   content: BedrockContentBlock[];
@@ -141,8 +142,8 @@ function normalizeMessagesForBedrock(
             });
             continue;
           }
-          // Only attach raw PDF document block if no rendered page images are present
-          if (!hasAnyRasterImage) {
+          // Only attach raw PDF document block on models that support Converse document blocks
+          if (!hasAnyRasterImage && allowPdfDocumentBlock) {
             const parsedPdf = parseDataUrlPdf(att);
             if (parsedPdf) {
               blocks.push({
@@ -214,6 +215,31 @@ function normalizeMessagesForBedrock(
   return cleaned;
 }
 
+const UNAVAILABLE_MODEL_TTL_MS = 5 * 60 * 1000;
+const unavailableModelUntil = new Map<string, number>();
+
+function isModelTemporarilyUnavailable(key: string): boolean {
+  const until = unavailableModelUntil.get(key);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    unavailableModelUntil.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markModelTemporarilyUnavailableIfGated(key: string, errMsg: string): void {
+  if (
+    errMsg.includes("not available for this account") ||
+    errMsg.includes("use case details have not been submitted") ||
+    errMsg.includes("on-demand throughput isn’t supported") ||
+    errMsg.includes("on-demand throughput isn't supported") ||
+    errMsg.includes("marked by provider as Legacy")
+  ) {
+    unavailableModelUntil.set(key, Date.now() + UNAVAILABLE_MODEL_TTL_MS);
+  }
+}
+
 async function invokeBedrockConverse(
   region: string,
   modelOrProfileId: string,
@@ -225,14 +251,20 @@ async function invokeBedrockConverse(
   const hostname = `bedrock-runtime.${region}.amazonaws.com`;
   const path = `/model/${encodeURIComponent(modelOrProfileId)}/converse`;
 
+  const allowPdfDocumentBlock =
+    modelOrProfileId.includes("claude") || modelOrProfileId.includes("nova");
+
   const normalizedMessages = normalizeMessagesForBedrock(
     messages,
-    includeImageBytes
+    includeImageBytes,
+    allowPdfDocumentBlock
   );
 
   const hideSampling =
     modelOrProfileId.includes("claude-opus-5") ||
-    modelOrProfileId.includes("claude-fable-5");
+    modelOrProfileId.includes("claude-fable-5") ||
+    modelOrProfileId.includes("claude-opus-4-7") ||
+    modelOrProfileId.includes("claude-opus-4-8");
 
   const bodyObj: Record<string, unknown> = {
     messages: normalizedMessages,
@@ -388,33 +420,41 @@ export const handler = async (event: AskGpt6SolEvent) => {
     (m) => m.attachments && m.attachments.length > 0
   );
 
-  // Live AWS Bedrock: try Claude Opus 5.5 first (supports both TEXT and IMAGE), then multimodal/text fallbacks
+  // Live AWS Bedrock: prioritize Claude Opus (5.5 -> 4.6 -> Sonnet 4.6), then high-precision
+  // 235B/124B vision models (Qwen3-VL 235B & Mistral Pixtral Large) instead of small 17B fallbacks
   const candidateAttempts: Array<{ model: string; withImages: boolean }> =
     hasImages
       ? [
           { model: profileId, withImages: true },
           { model: "global.anthropic.claude-opus-5-5", withImages: true },
-          { model: "anthropic.claude-opus-5-5", withImages: true },
-          { model: "us.meta.llama4-maverick-17b-instruct-v1:0", withImages: true },
+          { model: "us.anthropic.claude-opus-4-6-v1", withImages: true },
+          { model: "global.anthropic.claude-opus-4-6-v1", withImages: true },
+          { model: "us.anthropic.claude-sonnet-4-6", withImages: true },
+          { model: "qwen.qwen3-vl-235b-a22b", withImages: true },
+          { model: "us.mistral.pixtral-large-2502-v1:0", withImages: true },
+          { model: "google.gemma-3-27b-it", withImages: true },
           { model: "us.amazon.nova-pro-v1:0", withImages: true },
-          { model: "us.meta.llama4-scout-17b-instruct-v1:0", withImages: true },
-          { model: "us.amazon.nova-2-lite-v1:0", withImages: true },
-          { model: "us.amazon.nova-lite-v1:0", withImages: true },
         ]
       : [
           { model: profileId, withImages: false },
           { model: "global.anthropic.claude-opus-5-5", withImages: false },
-          { model: "anthropic.claude-opus-5-5", withImages: false },
+          { model: "us.anthropic.claude-opus-4-6-v1", withImages: false },
+          { model: "global.anthropic.claude-opus-4-6-v1", withImages: false },
+          { model: "us.anthropic.claude-sonnet-4-6", withImages: false },
           { model: "openai.gpt-oss-120b-1:0", withImages: false },
-          { model: "us.meta.llama4-maverick-17b-instruct-v1:0", withImages: false },
+          { model: "qwen.qwen3-vl-235b-a22b", withImages: false },
           { model: "us.amazon.nova-pro-v1:0", withImages: false },
-          { model: "us.amazon.nova-lite-v1:0", withImages: false },
         ];
 
   let primaryError = "";
   let lastError = "";
 
   for (const attempt of candidateAttempts) {
+    const cacheKey = `${region}::${attempt.model}`;
+    if (isModelTemporarilyUnavailable(cacheKey)) {
+      continue;
+    }
+
     try {
       const result = await invokeBedrockConverse(
         region,
@@ -448,6 +488,7 @@ export const handler = async (event: AskGpt6SolEvent) => {
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      markModelTemporarilyUnavailableIfGated(cacheKey, msg);
       if (!primaryError) primaryError = msg;
       lastError = msg;
     }
