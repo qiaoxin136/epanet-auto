@@ -245,24 +245,119 @@ function formatFacilityId(prefix: string, index1: number, padWidth: number): str
   return `${prefix}${String(index1).padStart(padWidth, "0")}`;
 }
 
-export function getLayerStandardIdRange(key: WaterLayerKey, count: number): string {
-  if (count <= 0) return "None";
-  switch (key) {
-    case "pipe":
-      return `${formatFacilityId("P", 1, 5)} – ${formatFacilityId("P", count, 5)}`;
-    case "tank":
-      return `${formatFacilityId("T", 1, 3)} – ${formatFacilityId("T", count, 3)}`;
-    case "pump":
-      return `${formatFacilityId("pump", 1, 3)} – ${formatFacilityId("pump", count, 3)}`;
-    case "wtp":
-      return `${formatFacilityId("WTP", 1, 3)} – ${formatFacilityId("WTP", count, 3)}`;
-    case "hydrant":
-      return `${formatFacilityId("H", 1, 5)} – ${formatFacilityId("H", count, 5)}`;
-    case "pressure_zone":
-      return `${formatFacilityId("PZ", 1, 2)} – ${formatFacilityId("PZ", count, 2)}`;
-    case "water_demand":
-      return `${count} demand records`;
+export function extractFeatureFacilityId(
+  props?: Record<string, unknown> | null
+): string | null {
+  if (!props) return null;
+  let rawVal: unknown = props.FacilityID;
+  if (rawVal === undefined || rawVal === null || String(rawVal).trim() === "") {
+    for (const [k, v] of Object.entries(props)) {
+      if (k.replace(/[_\-\s]/g, "").toLowerCase() === "facilityid") {
+        if (v !== undefined && v !== null && String(v).trim() !== "") {
+          rawVal = v;
+          break;
+        }
+      }
+    }
   }
+  if (rawVal === undefined || rawVal === null) return null;
+  const cleaned = String(rawVal)
+    .trim()
+    .replace(/^["']+|["']+$/g, "")
+    .replace(/[\s;]+/g, "_")
+    .trim();
+  if (!cleaned || /^(null|undefined|none|n\/a|na)$/i.test(cleaned)) {
+    return null;
+  }
+  return cleaned;
+}
+
+function summarizeIdList(ids: string[]): string {
+  if (ids.length === 0) return "None";
+  if (ids.length === 1) return ids[0];
+  if (ids.length <= 3) return ids.join(", ");
+  return `${ids[0]} – ${ids[ids.length - 1]}`;
+}
+
+function allocateUniqueEpanetId(
+  preferredId: string | null,
+  fallbackPrefix: string,
+  fallbackIndex1: number,
+  padWidth: number,
+  usedIds: Set<string>,
+  reservedIds?: Set<string>
+): string {
+  if (preferredId) {
+    if (!usedIds.has(preferredId)) {
+      usedIds.add(preferredId);
+      return preferredId;
+    }
+    let suffix = 2;
+    while (usedIds.has(`${preferredId}_${suffix}`)) {
+      suffix++;
+    }
+    const deduped = `${preferredId}_${suffix}`;
+    usedIds.add(deduped);
+    return deduped;
+  }
+
+  let seq = Math.max(1, fallbackIndex1);
+  let candidate = formatFacilityId(fallbackPrefix, seq, padWidth);
+  while (usedIds.has(candidate) || reservedIds?.has(candidate)) {
+    seq++;
+    candidate = formatFacilityId(fallbackPrefix, seq, padWidth);
+  }
+  usedIds.add(candidate);
+  return candidate;
+}
+
+export function getLayerStandardIdRange(
+  key: WaterLayerKey,
+  count: number,
+  features?: GeoJsonFeature[]
+): string {
+  if (count <= 0) return "None";
+  if (key === "water_demand") {
+    return `${count} demand records`;
+  }
+
+  const fallbackSpec: Record<
+    Exclude<WaterLayerKey, "water_demand">,
+    { prefix: string; pad: number }
+  > = {
+    pipe: { prefix: "P", pad: 5 },
+    tank: { prefix: "T", pad: 3 },
+    pump: { prefix: "pump", pad: 3 },
+    wtp: { prefix: "WTP", pad: 3 },
+    hydrant: { prefix: "H", pad: 5 },
+    pressure_zone: { prefix: "PZ", pad: 2 },
+  };
+  const { prefix, pad } = fallbackSpec[key];
+
+  if (features && features.length > 0) {
+    const reserved = new Set<string>();
+    for (const f of features) {
+      const fid = extractFeatureFacilityId(f.properties);
+      if (fid) reserved.add(fid);
+    }
+    const used = new Set<string>();
+    const resolved = features.map((f, idx) =>
+      allocateUniqueEpanetId(
+        extractFeatureFacilityId(f.properties),
+        prefix,
+        idx + 1,
+        pad,
+        used,
+        reserved
+      )
+    );
+    return summarizeIdList(resolved);
+  }
+
+  if (count === 1) {
+    return formatFacilityId(prefix, 1, pad);
+  }
+  return `${formatFacilityId(prefix, 1, pad)} – ${formatFacilityId(prefix, count, pad)}`;
 }
 
 export function isLikelyPipeJsonFile(
@@ -372,7 +467,11 @@ export function parseWaterJsonFile(
     featureCount: collection.features.length,
     geometryTypes: Array.from(geomSet),
     idPrefix: spec.idPrefix,
-    standardizedIdRange: getLayerStandardIdRange(key, collection.features.length),
+    standardizedIdRange: getLayerStandardIdRange(
+      key,
+      collection.features.length,
+      collection.features
+    ),
     data: collection,
     rawText,
   };
@@ -480,14 +579,14 @@ export function auditWaterSystem(
       component: "Storage Tank (tank.json)",
       status: "missing",
       summary: "No Tank or WTP/Reservoir source uploaded — EPANET requires at least one fixed-grade/storage node.",
-      recommendation: "Upload tank.json (T001…) or wtp.json (WTP001…) so build-epanet can auto-connect P_T001 lead pipes.",
+      recommendation: "Upload tank.json (with FacilityID) or wtp.json so build-epanet can auto-connect P_<FacilityID> lead pipes.",
     });
   } else if (tankLayer && tankLayer.featureCount > 0) {
     items.push({
       id: "layer-tank",
       component: "Storage Tank (tank.json)",
       status: "pass",
-      summary: `${tankLayer.featureCount} tank(s) loaded (${tankLayer.fileName}) → FacilityID ${tankLayer.standardizedIdRange} with auto-connector pipe(s) P_T001…`,
+      summary: `${tankLayer.featureCount} tank(s) loaded (${tankLayer.fileName}) → FacilityID ${tankLayer.standardizedIdRange} with auto-connector pipe(s) P_<FacilityID>`,
     });
   } else {
     items.push({
@@ -508,14 +607,14 @@ export function auditWaterSystem(
       component: "Pump Station (pump.json)",
       status: "missing",
       summary: "Missing pump.json layer.",
-      recommendation: "Upload pump.json so build-epanet can generate pump001… links and 3-point design curves (C_pump001…).",
+      recommendation: "Upload pump.json (with FacilityID) so build-epanet can generate pump links and 3-point design curves (C_<FacilityID>).",
     });
   } else {
     items.push({
       id: "layer-pump",
       component: "Pump Station (pump.json)",
       status: "pass",
-      summary: `${pumpLayer.featureCount} pump(s) loaded (${pumpLayer.fileName}) → FacilityID ${pumpLayer.standardizedIdRange} + curves C_pump001…`,
+      summary: `${pumpLayer.featureCount} pump(s) loaded (${pumpLayer.fileName}) → FacilityID ${pumpLayer.standardizedIdRange} + curves C_<FacilityID>`,
     });
   }
 
@@ -967,6 +1066,30 @@ export function buildEpanetModel(
   }
 
   const nodes: NodeRec[] = [];
+  const usedNodeIds = new Set<string>();
+  const usedLinkIds = new Set<string>();
+  const usedCurveIds = new Set<string>();
+
+  // Reserve explicit GIS FacilityIDs so auto-generated fallback IDs never collide with them
+  const reservedNodeFacilityIds = new Set<string>();
+  for (const f of layers.tank?.data.features || []) {
+    const fid = extractFeatureFacilityId(f.properties);
+    if (fid) reservedNodeFacilityIds.add(fid);
+  }
+  for (const f of layers.wtp?.data.features || []) {
+    const fid = extractFeatureFacilityId(f.properties);
+    if (fid) reservedNodeFacilityIds.add(fid);
+  }
+
+  const reservedLinkFacilityIds = new Set<string>();
+  for (const f of layers.pipe?.data.features || []) {
+    const fid = extractFeatureFacilityId(f.properties);
+    if (fid) reservedLinkFacilityIds.add(fid);
+  }
+  for (const f of layers.pump?.data.features || []) {
+    const fid = extractFeatureFacilityId(f.properties);
+    if (fid) reservedLinkFacilityIds.add(fid);
+  }
 
   function findOrCreateJunction(pt: [number, number]): NodeRec {
     for (const n of nodes) {
@@ -977,7 +1100,14 @@ export function buildEpanetModel(
       }
     }
     const idx = nodes.length + 1;
-    const id = formatFacilityId("N", idx, 4);
+    const id = allocateUniqueEpanetId(
+      null,
+      "N",
+      idx,
+      4,
+      usedNodeIds,
+      reservedNodeFacilityIds
+    );
     // Sample ground elevation ONLY from the downloaded DEM GeoTIFF raster
     const sampledDemElevFt = activeDemRaster
       ? samplePointElevationFeet(pt)
@@ -1010,10 +1140,17 @@ export function buildEpanetModel(
     return best;
   }
 
-  // 1. Pressure zones (PZ01, PZ02...)
+  // 1. Pressure zones (named from FacilityID when present, fallback PZ01, PZ02...)
   const pzFeatures = layers.pressure_zone?.data.features || [];
+  const usedPzIds = new Set<string>();
   const pzZones = pzFeatures.map((f, idx) => ({
-    id: formatFacilityId("PZ", idx + 1, 2),
+    id: allocateUniqueEpanetId(
+      extractFeatureFacilityId(f.properties),
+      "PZ",
+      idx + 1,
+      2,
+      usedPzIds
+    ),
     name: String(f.properties?.Name ?? f.properties?.NAME ?? `Zone ${idx + 1}`),
     rings: extractPolygonRings(f.geometry),
   }));
@@ -1027,7 +1164,7 @@ export function buildEpanetModel(
     return pzZones[0]?.id || "PZ01";
   }
 
-  // 2. Pipes (P00001...)
+  // 2. Pipes (named after "FacilityID" field in pipe.json, fallback P00001...)
   interface PipeRec {
     id: string;
     node1: string;
@@ -1042,6 +1179,7 @@ export function buildEpanetModel(
   }
 
   const pipes: PipeRec[] = [];
+  const distributionPipeIds: string[] = [];
   const pipeFeatures = layers.pipe?.data.features || [];
 
   pipeFeatures.forEach((f, idx) => {
@@ -1076,9 +1214,18 @@ export function buildEpanetModel(
     const material = String(props.Material ?? props.MATERIAL ?? "DIP");
 
     const crossesBoundary = pzZones.length > 1 && n1.pzId !== n2.pzId;
+    const pipeId = allocateUniqueEpanetId(
+      extractFeatureFacilityId(props),
+      "P",
+      pipes.length + 1 || idx + 1,
+      5,
+      usedLinkIds,
+      reservedLinkFacilityIds
+    );
+    distributionPipeIds.push(pipeId);
 
     pipes.push({
-      id: formatFacilityId("P", pipes.length + 1 || idx + 1, 5),
+      id: pipeId,
       node1: n1.id,
       node2: n2.id,
       lengthFt: Number(Math.max(10, lenFt).toFixed(2)),
@@ -1095,8 +1242,17 @@ export function buildEpanetModel(
   if (nodes.length < 2) {
     const n1 = findOrCreateJunction([570800, 875000]);
     const n2 = findOrCreateJunction([571200, 875400]);
+    const fallbackPipeId = allocateUniqueEpanetId(
+      null,
+      "P",
+      1,
+      5,
+      usedLinkIds,
+      reservedLinkFacilityIds
+    );
+    distributionPipeIds.push(fallbackPipeId);
     pipes.push({
-      id: "P00001",
+      id: fallbackPipeId,
       node1: n1.id,
       node2: n2.id,
       lengthFt: 1264.91,
@@ -1128,7 +1284,7 @@ export function buildEpanetModel(
     }
   }
 
-  // 4. Connect Tanks (T001...) + Connector Pipes (P_T001...)
+  // 4. Connect Tanks (named after "FacilityID" field in tank.json, fallback T001...) + Connector Pipes (P_<TankID>)
   interface TankRec {
     id: string;
     x: number;
@@ -1150,7 +1306,14 @@ export function buildEpanetModel(
       nodes[0].y + 50,
     ];
     const props = f.properties || {};
-    const tankId = formatFacilityId("T", idx + 1, 3);
+    const tankId = allocateUniqueEpanetId(
+      extractFeatureFacilityId(props),
+      "T",
+      idx + 1,
+      3,
+      usedNodeIds,
+      reservedNodeFacilityIds
+    );
     const maxLevelFt = Number(props.Depth ?? props.MaxLevelFt ?? 30) || 30;
     // Sample tank ground elevation ONLY from the downloaded DEM GeoTIFF
     const bottomElevFt = activeDemRaster
@@ -1164,7 +1327,14 @@ export function buildEpanetModel(
       10,
       Number(Math.hypot(leadJunction.x - pt[0], leadJunction.y - pt[1]).toFixed(2))
     );
-    const connectorPipeId = `P_${tankId}`;
+    const connectorPipeId = allocateUniqueEpanetId(
+      `P_${tankId}`,
+      "P_T",
+      idx + 1,
+      3,
+      usedLinkIds,
+      reservedLinkFacilityIds
+    );
 
     tanks.push({
       id: tankId,
@@ -1193,7 +1363,7 @@ export function buildEpanetModel(
     });
   });
 
-  // 5. WTP / Reservoirs (WTP001...)
+  // 5. WTP / Reservoirs (named after "FacilityID" field in wtp.json, fallback WTP001...)
   interface ReservoirRec {
     id: string;
     x: number;
@@ -1210,13 +1380,27 @@ export function buildEpanetModel(
       nodes[0].x - 120,
       nodes[0].y - 80,
     ];
-    const wtpId = formatFacilityId("WTP", idx + 1, 3);
+    const wtpId = allocateUniqueEpanetId(
+      extractFeatureFacilityId(f.properties),
+      "WTP",
+      idx + 1,
+      3,
+      usedNodeIds,
+      reservedNodeFacilityIds
+    );
     // Sample WTP/reservoir ground elevation strictly from the downloaded DEM GeoTIFF
     const headFt = activeDemRaster
       ? samplePointElevationFeet(pt)
       : nodes[0]?.elevFt ?? 5.0;
     const leadJunction = findNearestJunction(pt);
-    const connectorPipeId = `P_${wtpId}`;
+    const connectorPipeId = allocateUniqueEpanetId(
+      `P_${wtpId}`,
+      "P_WTP",
+      idx + 1,
+      3,
+      usedLinkIds,
+      reservedLinkFacilityIds
+    );
 
     reservoirs.push({
       id: wtpId,
@@ -1241,7 +1425,7 @@ export function buildEpanetModel(
     });
   });
 
-  // 6. Pumps (pump001...) & 3-Point Design Curves (C_pump001...)
+  // 6. Pumps (named after "FacilityID" field in pump.json, fallback pump001...) & 3-Point Design Curves (C_<PumpID>)
   interface PumpRec {
     id: string;
     suctionNodeId: string;
@@ -1261,8 +1445,21 @@ export function buildEpanetModel(
       nodes[0].y + 20,
     ];
     const props = f.properties || {};
-    const pumpId = formatFacilityId("pump", idx + 1, 3);
-    const curveId = `C_${pumpId}`;
+    const pumpId = allocateUniqueEpanetId(
+      extractFeatureFacilityId(props),
+      "pump",
+      idx + 1,
+      3,
+      usedLinkIds,
+      reservedLinkFacilityIds
+    );
+    const curveId = allocateUniqueEpanetId(
+      `C_${pumpId}`,
+      "C_pump",
+      idx + 1,
+      3,
+      usedCurveIds
+    );
 
     let flowGpm = Number(props.GPM ?? props.DesignFlowGPM ?? props.FlowGPM ?? NaN);
     if (!Number.isFinite(flowGpm)) {
@@ -1294,7 +1491,13 @@ export function buildEpanetModel(
     });
   });
 
-  const hydrantCount = layers.hydrant?.featureCount || 0;
+  const hydrantFeatures = layers.hydrant?.data.features || [];
+  const hydrantCount = hydrantFeatures.length;
+  const hydrantIds = hydrantFeatures.map(
+    (f, idx) =>
+      extractFeatureFacilityId(f.properties) ||
+      formatFacilityId("H", idx + 1, 5)
+  );
   const closedBoundaryPipes = pipes.filter((p) => p.crossesPzBoundary).length;
   const openPipes = pipes.length - closedBoundaryPipes;
 
@@ -1426,33 +1629,25 @@ export function buildEpanetModel(
   ];
 
   const facilityIdRanges: Record<string, string> = {
-    Pipes:
-      pipes.length > 0
-        ? `P00001 – ${formatFacilityId("P", pipeFeatures.length || 1, 5)}`
-        : "None",
-    Junctions:
-      nodes.length > 0
-        ? `N0001 – ${formatFacilityId("N", nodes.length, 4)}`
-        : "None",
+    Pipes: summarizeIdList(distributionPipeIds),
+    Junctions: summarizeIdList(nodes.map((n) => n.id)),
     Tanks:
       tanks.length > 0
-        ? `T001 – ${formatFacilityId("T", tanks.length, 3)} (Connectors: P_T001…)`
+        ? `${summarizeIdList(tanks.map((t) => t.id))} (Connectors: ${summarizeIdList(
+            tanks.map((t) => t.connectorPipeId)
+          )})`
         : "None",
     Pumps:
       pumps.length > 0
-        ? `pump001 – ${formatFacilityId("pump", pumps.length, 3)} (Curves: C_pump001…)`
+        ? `${summarizeIdList(pumps.map((pm) => pm.id))} (Curves: ${summarizeIdList(
+            pumps.map((pm) => pm.curveId)
+          )})`
         : "None",
-    WTP:
-      reservoirs.length > 0
-        ? `WTP001 – ${formatFacilityId("WTP", reservoirs.length, 3)}`
-        : "None",
-    Hydrants:
-      hydrantCount > 0
-        ? `H00001 – ${formatFacilityId("H", hydrantCount, 5)}`
-        : "None",
+    WTP: summarizeIdList(reservoirs.map((r) => r.id)),
+    Hydrants: summarizeIdList(hydrantIds),
     PressureZones:
       pzZones.length > 0
-        ? `PZ01 – ${formatFacilityId("PZ", pzZones.length, 2)}`
+        ? summarizeIdList(pzZones.map((z) => z.id))
         : "PZ01",
   };
 
@@ -1483,10 +1678,10 @@ export function buildEpanetModel(
     `- **Water System JSON Folder:** \`${waterJsonFolder || "Default Water JSON Folder"}\``,
     `- **DEM Elevation Source (Downloaded GeoTIFF Only):** \`${demSourceFile}\` (\`${nodes.length}\` junctions & \`${tanks.length}\` tank(s) sampled, \`${minSampledElevFt.toFixed(2)}–${maxSampledElevFt.toFixed(2)} ft\`, mean \`${meanSampledElevFt.toFixed(2)} ft ${activeDemRaster?.verticalDatum || "NAVD88"}\`)`,
     "",
-    "#### Standardized `FacilityID` Ranges",
-    "| Asset Layer | Standardized ID Range | Count |",
+    "#### Model `FacilityID` Summary",
+    "| Asset Layer | `FacilityID` Range / Names | Count |",
     "| --- | --- | --- |",
-    `| **Distribution Pipes** | \`${facilityIdRanges.Pipes}\` | ${pipeFeatures.length || 1} |`,
+    `| **Distribution Pipes** | \`${facilityIdRanges.Pipes}\` | ${distributionPipeIds.length} |`,
     `| **Distribution Junctions** | \`${facilityIdRanges.Junctions}\` | ${nodes.length} |`,
     `| **Storage Tanks + Connectors** | \`${facilityIdRanges.Tanks}\` | ${tanks.length} |`,
     `| **Pumps + 3-Pt Curves** | \`${facilityIdRanges.Pumps}\` | ${pumps.length} |`,
@@ -1542,7 +1737,7 @@ export function recalculateBuildResultFromInp(
   const junctionIds: string[] = [];
   const reservoirIds: string[] = [];
   const tankIds: string[] = [];
-  const pipeIds: string[] = [];
+  const pipeRows: Array<{ id: string; node1: string; node2: string }> = [];
   const pumpIds: string[] = [];
   let openPipes = 0;
   let closedBoundaryPipes = 0;
@@ -1575,7 +1770,7 @@ export function recalculateBuildResultFromInp(
     } else if (currentSection === "TANKS" && cols.length >= 2) {
       tankIds.push(cols[0]);
     } else if (currentSection === "PIPES" && cols.length >= 6) {
-      pipeIds.push(cols[0]);
+      pipeRows.push({ id: cols[0], node1: cols[1], node2: cols[2] });
       const statusCol = (cols[7] || "OPEN").toUpperCase();
       if (statusCol.startsWith("CLOS")) {
         closedBoundaryPipes++;
@@ -1607,26 +1802,33 @@ export function recalculateBuildResultFromInp(
   ).trim();
   const safeModelName = resolvedFileName.replace(/\.inp$/i, "");
 
+  const storageNodeSet = new Set<string>([...tankIds, ...reservoirIds]);
+  const mainPipeIds = pipeRows
+    .filter((p) => !storageNodeSet.has(p.node1) && !storageNodeSet.has(p.node2))
+    .map((p) => p.id);
+  const allPipeIds = pipeRows.map((p) => p.id);
+  const displayPipeIds = mainPipeIds.length > 0 ? mainPipeIds : allPipeIds;
+
   const facilityIdRanges: Record<string, string> = {
     Pipes:
-      pipeIds.length > 0
-        ? `${pipeIds[0]} – ${pipeIds[pipeIds.length - 1]}`
+      displayPipeIds.length > 0
+        ? summarizeIdList(displayPipeIds)
         : prevResult?.facilityIdRanges.Pipes || "None",
     Junctions:
       junctionIds.length > 0
-        ? `${junctionIds[0]} – ${junctionIds[junctionIds.length - 1]}`
+        ? summarizeIdList(junctionIds)
         : prevResult?.facilityIdRanges.Junctions || "None",
     Tanks:
       tankIds.length > 0
-        ? `${tankIds[0]} – ${tankIds[tankIds.length - 1]}`
+        ? summarizeIdList(tankIds)
         : prevResult?.facilityIdRanges.Tanks || "None",
     Pumps:
       pumpIds.length > 0
-        ? `${pumpIds[0]} – ${pumpIds[pumpIds.length - 1]}`
+        ? summarizeIdList(pumpIds)
         : prevResult?.facilityIdRanges.Pumps || "None",
     WTP:
       reservoirIds.length > 0
-        ? `${reservoirIds[0]} – ${reservoirIds[reservoirIds.length - 1]}`
+        ? summarizeIdList(reservoirIds)
         : prevResult?.facilityIdRanges.WTP || "None",
     Hydrants: prevResult?.facilityIdRanges.Hydrants || "None",
     PressureZones: prevResult?.facilityIdRanges.PressureZones || "PZ01",
@@ -1639,7 +1841,7 @@ export function recalculateBuildResultFromInp(
     inpFileName: resolvedFileName,
     stats: {
       junctions: junctionIds.length || prevResult?.stats.junctions || 0,
-      pipes: pipeIds.length || prevResult?.stats.pipes || 0,
+      pipes: allPipeIds.length || prevResult?.stats.pipes || 0,
       tanks: tankIds.length || prevResult?.stats.tanks || 0,
       tankConnectors: tankIds.length || prevResult?.stats.tankConnectors || 0,
       pumps: pumpIds.length || prevResult?.stats.pumps || 0,

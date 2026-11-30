@@ -67,8 +67,8 @@ function createInitialBuildSteps(
     {
       id: "step-crs-ids",
       stepNumber: 2,
-      title: "Reproject State Plane CRS & Standardize FacilityIDs",
-      detail: `Reproject to ${targetCrs || "EPSG:2264"} (ftUS) & assign P00001, N0001, T001, pump001, WTP001, H00001, PZ01`,
+      title: "Reproject State Plane CRS & Read FacilityIDs",
+      detail: `Reproject to ${targetCrs || "EPSG:2264"} (ftUS) & read "FacilityID" field for pipe, tank & pump`,
       status: "pending",
     },
     {
@@ -81,8 +81,9 @@ function createInitialBuildSteps(
     {
       id: "step-topology",
       stepNumber: 4,
-      title: "Build Pipe Topology & Auto-Connect Tanks / Pumps",
-      detail: "Snap pipe endpoints to junctions, add P_T001 tank leads & 3-point pump curves (C_pump001)",
+      title: "Build Pipe Topology & Auto-Connect Tanks / Pumps (by FacilityID)",
+      detail:
+        'Name pipe, tank & pump after "FacilityID" field; snap endpoints, add tank leads (P_<FacilityID>) & pump curves (C_<FacilityID>)',
       status: "pending",
     },
     {
@@ -1310,10 +1311,10 @@ function App({ user, signOut }: AppProps) {
       );
       setBuildProgressPercent(30);
       setBuildStageText(
-        `Step 2/6: Reprojecting to ${targetCrs} & Standardizing FacilityIDs...`
+        `Step 2/6: Reprojecting to ${targetCrs} & Reading FacilityIDs...`
       );
       setBuildDetailText(
-        "Assigning sequential IDs: P00001…, N0001…, T001…, pump001…, WTP001…, H00001…, PZ01…"
+        'Reading "FacilityID" field for pipe, tank & pump layers (junctions N0001…)…'
       );
       await pause(240);
 
@@ -1327,7 +1328,7 @@ function App({ user, signOut }: AppProps) {
             return {
               ...s,
               status: "completed",
-              detail: `CRS ${targetCrs} (ftUS) · Standardizing P00001…, N0001…, T001…, pump001…`,
+              detail: `CRS ${targetCrs} (ftUS) · Naming pipe, tank & pump from "FacilityID" field`,
             };
           }
           if (idx === 2) return { ...s, status: "running" };
@@ -1379,7 +1380,7 @@ function App({ user, signOut }: AppProps) {
             return {
               ...s,
               status: "completed",
-              detail: `CRS ${built.crs} (ftUS) · Pipes ${built.facilityIdRanges.Pipes} · Nodes ${built.facilityIdRanges.Junctions}`,
+              detail: `CRS ${built.crs} (ftUS) · Pipes: ${built.facilityIdRanges.Pipes} · Nodes: ${built.facilityIdRanges.Junctions}`,
             };
           }
           if (idx === 2) {
@@ -1395,10 +1396,10 @@ function App({ user, signOut }: AppProps) {
       );
       setBuildProgressPercent(66);
       setBuildStageText(
-        "Step 4/6: Building Pipe Topology & Auto-Connecting Tanks / Pumps..."
+        "Step 4/6: Naming Pipe, Tank & Pump by FacilityID & Connecting Topology..."
       );
       setBuildDetailText(
-        `Connecting ${built.stats.pipes} pipes, ${built.stats.tanks} tank connector(s), and ${built.stats.pumps} pump curve(s)...`
+        `FacilityIDs — Pipe: ${built.facilityIdRanges.Pipes} · Tank: ${built.facilityIdRanges.Tanks} · Pump: ${built.facilityIdRanges.Pumps}`
       );
       await pause(240);
 
@@ -1409,7 +1410,7 @@ function App({ user, signOut }: AppProps) {
             return {
               ...s,
               status: "completed",
-              detail: `${built.stats.junctions} junctions, ${built.stats.pipes} pipes, ${built.stats.tanks} tank leads, ${built.stats.pumpCurves} pump curves`,
+              detail: `FacilityIDs — Pipe: ${built.facilityIdRanges.Pipes} · Tank: ${built.facilityIdRanges.Tanks} · Pump: ${built.facilityIdRanges.Pumps} (${built.stats.junctions} junctions)`,
             };
           }
           if (idx === 4) return { ...s, status: "running" };
