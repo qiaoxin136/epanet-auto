@@ -1,0 +1,2 @@
+# Re-include local Amplify backend configuration for Vite build on Amplify Gen 3
+!amplify_outputs.json
